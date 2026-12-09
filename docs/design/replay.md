@@ -104,8 +104,8 @@ the track. Implemented via a small moq-net hook + an atmoq `GroupSource`:
   a subscriber's `start_group` is replayed up to the in-progress group in order,
   from the earlier of the cache and source floors, reading each group from the
   cache when present and intact and otherwise from the source.
-  Replay keeps one stream in flight and packs up to 16 groups per stream (fewer
-  past the group cache's frame/size limits) under
+  Replay keeps one stream in flight and packs up to 16 groups per stream
+  (bounded by `MAX_GROUP_FRAMES`/`MAX_GROUP_CACHE` when combining groups) under
   the first one's sequence, so it outruns live even at high RTT without
   deadlocking in-order readers, then joins the live loop at the in-progress
   group. The trait is sync and only called on the replay path (never the hot live

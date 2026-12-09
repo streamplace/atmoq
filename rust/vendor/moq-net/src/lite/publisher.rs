@@ -13,7 +13,7 @@ use crate::{
 		self,
 		priority::{Priority, PriorityHandle, PriorityQueue},
 	},
-	model::{Group, GroupConsumer, GroupProducer},
+	model::GroupConsumer,
 };
 
 use super::Version;
@@ -453,44 +453,46 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			// Re-read the live edge each pass: replay outruns the live rate, so `next` converges on it.
 			while let Some(latest) = track.latest().filter(|&latest| next < latest) {
 				let end = latest.min(next.saturating_add(REPLAY_GROUPS_PER_STREAM));
-				let mut producer: Option<GroupProducer> = None;
-				let (mut frames, mut bytes) = (0, 0);
+				let mut sequence = None;
+				let mut pack = Vec::new();
+				let mut bytes = 0u64;
 				while next < end {
 					let group = match carried.take() {
 						Some(group) => group,
 						None => Self::replay_frames(&track, source.as_deref(), next).await,
 					};
 					let size: u64 = group.iter().map(|frame| frame.len() as u64).sum();
-					// Past the group cache's limits, a pack's first frames are evicted before they're sent.
-					if producer.is_some() && (frames + group.len() > MAX_GROUP_FRAMES || bytes + size > MAX_GROUP_CACHE)
+					if !pack.is_empty()
+						&& (pack.len() + group.len() > MAX_GROUP_FRAMES || bytes + size > MAX_GROUP_CACHE)
 					{
 						carried = Some(group);
 						break;
 					}
-					(frames, bytes) = (frames + group.len(), bytes + size);
-					for frame in group {
-						producer
-							.get_or_insert_with(|| Group { sequence: next }.produce())
-							.write_frame(frame)?;
+					if !group.is_empty() {
+						sequence.get_or_insert(next);
+						bytes += size;
+						pack.extend(group);
 					}
 					next += 1;
+					if pack.len() >= MAX_GROUP_FRAMES || bytes >= MAX_GROUP_CACHE {
+						break;
+					}
 				}
-				let Some(mut producer) = producer else {
+				let Some(sequence) = sequence else {
 					continue;
 				};
-				producer.finish()?;
 
 				let msg = lite::Group {
 					subscribe: subscribe.id,
-					sequence: producer.sequence,
+					sequence,
 				};
 				let current_priority = *track_priority.borrow_and_update();
-				let handle = priority.insert(Priority::new(current_priority, producer.sequence));
-				Self::serve_group(
+				let handle = priority.insert(Priority::new(current_priority, sequence));
+				Self::serve_frames(
 					session.clone(),
 					msg,
 					handle,
-					producer.consume(),
+					pack,
 					track_stats.clone(),
 					track_priority.clone(),
 					version,
@@ -566,6 +568,57 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		source.and_then(|s| s.group(sequence)).unwrap_or_default()
 	}
 
+	async fn write_chunk(
+		stream: &mut Writer<S::SendStream, Version>,
+		chunk: &mut Bytes,
+		priority: &mut PriorityHandle,
+		track_priority: &mut tokio::sync::watch::Receiver<u8>,
+	) -> Result<(), Error> {
+		loop {
+			tokio::select! {
+				biased;
+				result = stream.write_all(chunk) => return result,
+				new_pri = priority.next() => stream.set_priority(new_pri),
+				Ok(()) = track_priority.changed() => {
+					priority.set_track(*track_priority.borrow_and_update());
+				}
+			}
+		}
+	}
+
+	async fn serve_frames(
+		session: S,
+		msg: lite::Group,
+		mut priority: PriorityHandle,
+		frames: Vec<Bytes>,
+		track_stats: std::sync::Arc<crate::PublisherTrack>,
+		mut track_priority: tokio::sync::watch::Receiver<u8>,
+		version: Version,
+	) -> Result<(), Error> {
+		let stream = session.open_uni().await.map_err(Error::from_transport)?;
+
+		let mut stream = Writer::new(stream, version);
+		stream.set_priority(priority.current());
+		stream.encode(&lite::DataType::Group).await?;
+		stream.encode(&msg).await?;
+		track_stats.group();
+
+		for mut frame in frames {
+			let n = frame.len() as u64;
+			stream.encode(&n).await?;
+			track_stats.frame();
+			Self::write_chunk(&mut stream, &mut frame, &mut priority, &mut track_priority).await?;
+			track_stats.bytes(n);
+		}
+
+		stream.finish()?;
+		stream.closed().await?;
+
+		tracing::debug!(sequence = %msg.sequence, "finished group");
+
+		Ok(())
+	}
+
 	async fn serve_group(
 		session: S,
 		msg: lite::Group,
@@ -624,21 +677,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 				match chunk? {
 					Some(mut chunk) => {
 						let n = chunk.len() as u64;
-						loop {
-							tokio::select! {
-								biased;
-								result = stream.write_all(&mut chunk) => {
-									result?;
-									break;
-								}
-								new_pri = priority.next() => {
-									stream.set_priority(new_pri);
-								}
-								Ok(()) = track_priority.changed() => {
-									priority.set_track(*track_priority.borrow_and_update());
-								}
-							}
-						}
+						Self::write_chunk(&mut stream, &mut chunk, &mut priority, &mut track_priority).await?;
 						track_stats.bytes(n);
 					}
 					None => break,
@@ -659,6 +698,7 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 mod tests {
 	use super::*;
 	use crate::coding::Decode;
+	use crate::model::{Group, GroupProducer};
 	use bytes::{Buf, Bytes};
 	use std::sync::{Arc, Mutex};
 
@@ -945,6 +985,41 @@ mod tests {
 
 		let (_, _, streams) = replay(producer.consume(), 8).await;
 		assert_eq!(streams.first().map(|(label, _)| *label), Some(0));
+	}
+
+	// A single source group larger than MAX_GROUP_FRAMES must stream intact instead of hitting CacheFull.
+	#[tokio::test(start_paused = true)]
+	async fn replay_delivers_oversized_source_group() {
+		struct OversizedSource;
+
+		impl crate::GroupSource for OversizedSource {
+			fn group(&self, sequence: u64) -> Option<Vec<Bytes>> {
+				match sequence {
+					0 => Some(
+						(0..MAX_GROUP_FRAMES + 5)
+							.map(|i| Bytes::from(format!("0:{i}")))
+							.collect(),
+					),
+					1 => Some(vec![Bytes::from("1:0")]),
+					_ => None,
+				}
+			}
+
+			fn oldest(&self) -> Option<u64> {
+				Some(0)
+			}
+		}
+
+		let mut producer = Track::new("t").produce();
+		producer.set_group_source(Arc::new(OversizedSource)).unwrap();
+		let _live = producer.create_group(Group { sequence: 2 }).unwrap();
+
+		let (_, max_unacked, streams) = replay(producer.consume(), 2).await;
+		assert_eq!(max_unacked, 1);
+		assert_eq!(streams[0].0, 0);
+		assert_eq!(streams[0].1.len(), MAX_GROUP_FRAMES + 5);
+		assert_eq!(streams[0].1.first().map(String::as_str), Some("0:0"));
+		assert_eq!(streams[1], (1, vec!["1:0".to_string()]));
 	}
 
 	/// Decode a group stream into its sequence label and frames.
