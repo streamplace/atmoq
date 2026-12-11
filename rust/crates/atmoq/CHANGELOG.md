@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/streamplace/atmoq/compare/v0.2.1...v0.2.2) - 2026-12-11
+
+### Other
+
+- serve ordered live groups one stream at a time and bump atmoq-moq-net to 0.1.14
+- stream replay packs directly and bump atmoq-moq-net to 0.1.13
+
 ## [0.2.1](https://github.com/streamplace/atmoq/compare/v0.2.0...v0.2.1) - 2026-11-04
 
 ### Other
