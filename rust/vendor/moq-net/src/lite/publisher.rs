@@ -439,73 +439,76 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 		// keeps one stream in flight so bytes land in order (concurrent streams deadlock
 		// in-order readers on connection flow control) and packs several groups per stream
 		// under the first one's sequence (unpacked, each costs a round trip: slower than live).
+		// An ordered subscriber that falls behind live catches up the same way.
 		let mut start = track.latest();
-		if let Some(requested) = subscribe.start_group {
-			let source = track.group_source();
+		let source = track.group_source();
+		let mut replay_from = subscribe.start_group.map(|requested| {
 			// Start from the earliest group the cache or the source still holds.
 			let oldest = [source.as_ref().and_then(|s| s.oldest()), track.oldest()]
 				.into_iter()
 				.flatten()
 				.min();
-			let mut next = oldest.map_or(requested, |oldest| requested.max(oldest));
-			// A group read for a pack it didn't fit, which leads the next one.
-			let mut carried = None;
-			// Re-read the live edge each pass: replay outruns the live rate, so `next` converges on it.
-			while let Some(latest) = track.latest().filter(|&latest| next < latest) {
-				let end = latest.min(next.saturating_add(REPLAY_GROUPS_PER_STREAM));
-				let mut sequence = None;
-				let mut pack = Vec::new();
-				let mut bytes = 0u64;
-				while next < end {
-					let group = match carried.take() {
-						Some(group) => group,
-						None => Self::replay_frames(&track, source.as_deref(), next).await,
-					};
-					let size: u64 = group.iter().map(|frame| frame.len() as u64).sum();
-					if !pack.is_empty()
-						&& (pack.len() + group.len() > MAX_GROUP_FRAMES || bytes + size > MAX_GROUP_CACHE)
-					{
-						carried = Some(group);
-						break;
-					}
-					if !group.is_empty() {
-						sequence.get_or_insert(next);
-						bytes += size;
-						pack.extend(group);
-					}
-					next += 1;
-					if pack.len() >= MAX_GROUP_FRAMES || bytes >= MAX_GROUP_CACHE {
-						break;
-					}
-				}
-				let Some(sequence) = sequence else {
-					continue;
-				};
-
-				let msg = lite::Group {
-					subscribe: subscribe.id,
-					sequence,
-				};
-				let current_priority = *track_priority.borrow_and_update();
-				let handle = priority.insert(Priority::new(current_priority, sequence));
-				Self::serve_frames(
-					session.clone(),
-					msg,
-					handle,
-					pack,
-					track_stats.clone(),
-					track_priority.clone(),
-					version,
-				)
-				.await?;
-			}
-			start = Some(next);
-		}
-		if let Some(start) = start {
-			track.start_at(start);
-		}
-
+			oldest.map_or(requested, |oldest| requested.max(oldest))
+		});
 		loop {
+			if let Some(mut next) = replay_from.take() {
+				// A group read for a pack it didn't fit, which leads the next one.
+				let mut carried = None;
+				// Re-read the live edge each pass: replay outruns the live rate, so `next` converges on it.
+				while let Some(latest) = track.latest().filter(|&latest| next < latest) {
+					let end = latest.min(next.saturating_add(REPLAY_GROUPS_PER_STREAM));
+					let mut sequence = None;
+					let mut pack = Vec::new();
+					let mut bytes = 0u64;
+					while next < end {
+						let group = match carried.take() {
+							Some(group) => group,
+							None => Self::replay_frames(&track, source.as_deref(), next).await,
+						};
+						let size: u64 = group.iter().map(|frame| frame.len() as u64).sum();
+						if !pack.is_empty()
+							&& (pack.len() + group.len() > MAX_GROUP_FRAMES || bytes + size > MAX_GROUP_CACHE)
+						{
+							carried = Some(group);
+							break;
+						}
+						if !group.is_empty() {
+							sequence.get_or_insert(next);
+							bytes += size;
+							pack.extend(group);
+						}
+						next += 1;
+						if pack.len() >= MAX_GROUP_FRAMES || bytes >= MAX_GROUP_CACHE {
+							break;
+						}
+					}
+					let Some(sequence) = sequence else {
+						continue;
+					};
+
+					let msg = lite::Group {
+						subscribe: subscribe.id,
+						sequence,
+					};
+					let current_priority = *track_priority.borrow_and_update();
+					let handle = priority.insert(Priority::new(current_priority, sequence));
+					Self::serve_frames(
+						session.clone(),
+						msg,
+						handle,
+						pack,
+						track_stats.clone(),
+						track_priority.clone(),
+						version,
+					)
+					.await?;
+				}
+				start = Some(next);
+			}
+			if let Some(start) = start.take() {
+				track.start_at(start);
+			}
+
 			let group = tokio::select! {
 				// Poll all active group futures; never matches but keeps them running.
 				true = async {
@@ -515,6 +518,13 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 				Some(group) = track.recv_group().transpose() => group,
 				else => return Ok(()),
 			}?;
+
+			// An ordered subscriber gets one stream at a time, so a stalled one pins a single
+			// group and can't deadlock; completed groups queued behind this one are packed.
+			if subscribe.ordered && track.latest() > Some(group.sequence) {
+				replay_from = Some(group.sequence);
+				continue;
+			}
 
 			let sequence = group.sequence;
 			tracing::debug!(subscribe = %subscribe.id, track = %track.name, sequence, "serving group");
@@ -527,25 +537,24 @@ impl<S: web_transport_trait::Session> Publisher<S> {
 			// Use the latest priority for new groups so SUBSCRIBE_UPDATE applies to them too.
 			let current_priority = *track_priority.borrow_and_update();
 			let handle = priority.insert(Priority::new(current_priority, sequence));
-			// `tasks` is unbounded, and each pending entry holds a GroupConsumer
-			// that keeps the group's frames alive past the track cache's own
-			// eviction. A subscriber that stops draining therefore pins group
-			// memory for as long as it stays connected. The guard rides along
-			// with the task so the count drops on completion *and* on
-			// cancellation. See crate::inflight.
+			// Serving holds the GroupConsumer past the cache's eviction; the guard counts it
+			// until completion or cancellation. See crate::inflight.
 			let in_flight = crate::InFlightGroup::new();
-			tasks.push(
-				Self::serve_group(
-					session.clone(),
-					msg,
-					handle,
-					group,
-					track_stats.clone(),
-					track_priority.clone(),
-					version,
-				)
-				.map(move |_| drop(in_flight)),
-			);
+			let serve = Self::serve_group(
+				session.clone(),
+				msg,
+				handle,
+				group,
+				track_stats.clone(),
+				track_priority.clone(),
+				version,
+			)
+			.map(move |_| drop(in_flight));
+			if subscribe.ordered {
+				serve.await;
+			} else {
+				tasks.push(serve);
+			}
 		}
 	}
 
@@ -728,6 +737,8 @@ mod tests {
 		/// Streams opened but not yet acked, and the most seen at once.
 		unacked: usize,
 		max_unacked: usize,
+		/// While set, no stream is acked: a subscriber that stopped draining.
+		stalled: bool,
 	}
 
 	#[derive(Clone, Default)]
@@ -816,6 +827,9 @@ mod tests {
 				std::future::pending::<()>().await;
 			}
 			tokio::time::sleep(RTT).await;
+			while self.wire.lock().unwrap().stalled {
+				tokio::time::sleep(RTT).await;
+			}
 			self.wire.lock().unwrap().unacked -= 1;
 			Ok(())
 		}
@@ -966,6 +980,78 @@ mod tests {
 			"a pack overflows the group cache"
 		);
 		let expected: Vec<String> = (1..LIVE).flat_map(|s| vec![s.to_string(); FRAMES]).collect();
+		assert_eq!(frames.concat(), expected);
+	}
+
+	// A stalled ordered subscriber must pin one group, not every new one (memory grows at the
+	// publish rate until it disconnects), and once it drains it must outpace a round trip per group.
+	#[tokio::test(start_paused = true)]
+	async fn ordered_live_serves_one_stream_at_a_time() {
+		const GROUPS: u64 = 40;
+		let version = Version::Lite04;
+		let session = RttSession::default();
+		session.wire.lock().unwrap().stalled = true;
+		let subscribe = lite::Subscribe {
+			id: 0,
+			broadcast: crate::Path::new("b"),
+			track: "t".into(),
+			priority: 0,
+			ordered: true,
+			max_latency: Duration::ZERO,
+			start_group: None,
+			end_group: None,
+		};
+		let stats = Arc::new(MoqStats::default().broadcast("b").publisher_track("t"));
+		let (_priority_tx, priority_rx) = tokio::sync::watch::channel(0);
+		let mut producer = Track::new("t").produce();
+		let run = Publisher::run_track(
+			session.clone(),
+			producer.consume(),
+			&subscribe,
+			PriorityQueue::default(),
+			stats,
+			priority_rx,
+			version,
+		);
+		let check = async {
+			// Publish only once run_track is at the live edge.
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			let mut groups = cache(&mut producer, 0..1);
+			tokio::time::sleep(RTT).await;
+			groups.extend(cache(&mut producer, 1..GROUPS));
+			tokio::time::sleep(RTT * 10).await;
+			assert_eq!(session.wire.lock().unwrap().streams.len(), 1);
+
+			session.wire.lock().unwrap().stalled = false;
+			let start = tokio::time::Instant::now();
+			let delivered = || {
+				let wire = session.wire.lock().unwrap();
+				wire.streams
+					.iter()
+					.filter_map(|s| parse(s, version))
+					.map(|(_, f)| f.len())
+					.sum::<usize>()
+			};
+			while delivered() < GROUPS as usize * FRAMES {
+				tokio::time::sleep(Duration::from_millis(1)).await;
+			}
+			start.elapsed()
+		};
+		let elapsed = tokio::select! {
+			res = run => panic!("run_track ended early: {res:?}"),
+			elapsed = check => elapsed,
+		};
+		assert!(
+			elapsed < RTT * (GROUPS as u32) / 4,
+			"{GROUPS} groups took {elapsed:?} at {RTT:?} RTT"
+		);
+
+		let wire = session.wire.lock().unwrap();
+		assert_eq!(wire.max_unacked, 1, "ordered streams must not overlap");
+		let (labels, frames): (Vec<u64>, Vec<Vec<String>>) =
+			wire.streams.iter().map(|s| parse(s, version).unwrap()).unzip();
+		assert!(labels.windows(2).all(|w| w[0] < w[1]), "labels {labels:?}");
+		let expected: Vec<String> = (0..GROUPS).flat_map(|s| vec![s.to_string(); FRAMES]).collect();
 		assert_eq!(frames.concat(), expected);
 	}
 

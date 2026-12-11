@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-11 (atmoq-moq-net fork)
+
+### Fixed
+
+- An ordered subscription gets live groups one stream at a time and catches up
+  with packed replay when it falls behind. Before, a subscriber that stopped
+  draining pinned every new group in memory until it disconnected, and an
+  in-order reader could deadlock on connection flow control.
+
 ## [0.1.13] - 2026-12-09 (atmoq-moq-net fork)
 
 ### Fixed

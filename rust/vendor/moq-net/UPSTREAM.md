@@ -14,8 +14,10 @@ cleanly on top of the pristine base:
    observable (below).
 6. Ordered, packed replay for `start_group`, fixing resumes that stall or never
    catch up (below).
+7. Ordered live delivery, one stream at a time, fixing a stalled subscriber
+   that pins every new group (below).
 
-All are additive except (4) and (6), which are bug fixes.
+All are additive except (4), (6) and (7), which are bug fixes.
 
 So that `cargo install atmoq` works before these land upstream, this copy is
 published to crates.io under the fork name
@@ -208,3 +210,27 @@ live), `replay_starts_from_the_cache_when_it_reaches_further_back`, and
 **Upstream note:** moq-lite has no FETCH, and replay reuses group streams. A
 real fix upstream would probably let a subscriber that sends `ordered = true`
 get ordered, serially paced delivery of completed groups.
+
+## Change: ordered live delivery, one stream at a time (bug fix)
+
+The live loop in `run_track` opened one concurrent `serve_group` task per new
+group, with no limit. An in-order reader (atmoq-go) that stalls for a couple of
+seconds hits the same deadlock that change 6 fixed for replay: later groups fill
+its connection flow-control window while the group it is reading starves. QUIC
+keepalives hold the session open, so every new group is pinned in memory at the
+publish rate until the subscriber disconnects. In production this grew one
+relay by about 9 GB/hour until the host thrashed.
+
+A subscriber that sends `ordered = true` now gets the in-progress group as one
+stream, awaited before the next. If completed groups are queued behind it when
+it finishes, the loop catches up through change 6's packed replay instead (from
+the cache or the `GroupSource`), then goes live again. A stalled subscriber pins
+one group (or one pack), and once it drains it recovers the backlog without a
+gap. Unordered subscriptions are unchanged.
+
+A bounded window of several concurrent streams was tried first and still
+deadlocked: after a stall longer than the replay window, three later groups
+already buffered at the client held its whole connection window while the
+fourth starved, and stream priority didn't prevent it. Only one stream at a time
+rules it out. `ordered_live_serves_one_stream_at_a_time` covers the bound,
+order, and catch-up throughput under a simulated RTT.
