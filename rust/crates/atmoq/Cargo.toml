@@ -22,7 +22,7 @@ futures-util.workspace = true
 # in-tree copy locally, and the version is what the published crate resolves.
 moq-native = { package = "atmoq-moq-native", version = "0.17.1", path = "../../vendor/moq-native" }
 moq-native-07.workspace = true
-moq-net = { package = "atmoq-moq-net", version = "0.1.12", path = "../../vendor/moq-net" }
+moq-net = { package = "atmoq-moq-net", version = "0.1.14", path = "../../vendor/moq-net" }
 moq-transport-07.workspace = true
 opentelemetry = "0.32"
 opentelemetry-otlp = { version = "0.32", features = ["grpc-tonic"] }

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-11 (atmoq-moq-net fork)
+
+### Fixed
+
+- An ordered subscription gets live groups one stream at a time and catches up
+  with packed replay when it falls behind. Before, a subscriber that stopped
+  draining pinned every new group in memory until it disconnected, and an
+  in-order reader could deadlock on connection flow control.
+
+## [0.1.13] - 2026-12-09 (atmoq-moq-net fork)
+
+### Fixed
+
+- A `start_group` resume is now replayed from the cache or `GroupSource` in
+  order, one stream at a time, with up to 16 groups packed per stream (capped at
+  `MAX_GROUP_FRAMES` / `MAX_GROUP_CACHE` when combining groups, while single
+  oversized source groups stream directly without cache eviction). Before,
+  replay could fall permanently behind live on high-latency links, and cached
+  groups served concurrently could deadlock in-order readers on flow control.
+
 ## [0.1.12] - 2026-07-25 (atmoq-moq-net fork)
 
 ### Added
